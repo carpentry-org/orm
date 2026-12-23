@@ -38,6 +38,24 @@ driver.
 The first argument to `derive-model` is the type, the second is the backend
 module, and the third is the array of primary-key fields (one or more).
 
+The table is called like the type and its columns like the fields, spelled
+exactly the same. Generated SQL puts these names in double quotes, so
+fields such as `first-name`, `done?`, or `order` work.
+
+In the SQL fragments you write yourself, put names that are not plain SQL
+identifiers in double quotes too, with the table in front: SQLite takes an
+unknown quoted name on its own for a string instead of reporting it. Only
+the columns a SET clause assigns to are written without the table.
+
+```clojure
+(deftype Person [id Int first-name String])
+(derive-model Person SQLiteBackend [id Int])
+
+(Person.find-where &db
+                   "\"Person\".\"first-name\" = ?1"
+                   &[(to-sqlite3 @"ann")])
+```
+
 ### Nullable columns
 
 A field typed `(Maybe T)` becomes a nullable column. `Maybe.Nothing`

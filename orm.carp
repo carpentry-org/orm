@@ -104,18 +104,28 @@ any database with a backend.
                       'extract-col
                       (list (list 'quote t) (list 'quote var-sym))))
 
+  (hidden quote-name)
+  (defndynamic quote-name [n] (String.concat ["\"" (str n) "\""]))
+
+  ; SQLite reads an unknown quoted name as a string unless its table is in front.
+  (hidden qualify-name)
+  (defndynamic qualify-name [table n]
+    (String.concat [(ORM.quote-name table) "." (ORM.quote-name n)]))
+
   (hidden sql-col-defs)
   (defndynamic sql-col-defs [backend mems]
     (ORM.join ", "
               (map
                 (fn [m]
                   (String.concat
-                    [(str (car m)) " " (ORM.sql-type-for backend (cadr m))]))
+                    [(ORM.quote-name (car m))
+                     " "
+                     (ORM.sql-type-for backend (cadr m))]))
                 mems)))
 
   (hidden sql-col-names)
   (defndynamic sql-col-names [mems]
-    (ORM.join ", " (map (fn [m] (str (car m))) mems)))
+    (ORM.join ", " (map (fn [m] (ORM.quote-name (car m))) mems)))
 
   (hidden sql-placeholders)
   (defndynamic sql-placeholders [backend mems offset]
@@ -125,15 +135,13 @@ any database with a backend.
                 mems)))
 
   (hidden sql-where-eq)
-  (defndynamic sql-where-eq [backend mems offset sep]
+  (defndynamic sql-where-eq [backend names offset sep]
     (ORM.join sep
               (ORM.map-idx
-                (fn [i m]
+                (fn [i n]
                   (String.concat
-                    [(str (car m))
-                     "="
-                     (ORM.placeholder-for backend (+ i offset))]))
-                mems)))
+                    [n "=" (ORM.placeholder-for backend (+ i offset))]))
+                names)))
 
   (hidden row-accessor)
   (defndynamic row-accessor [name m] (list (Symbol.prefix name (car m)) 'row))
@@ -257,7 +265,9 @@ any database with a backend.
 
 (defmodule ORM
   (hidden quote-col)
-  (defn quote-col [col] (str* "\"" col "\"")))
+  (defn quote-col [col]
+    (let [doubled (Pattern.substitute &(Pattern.init "\"") col "\"\"" -1)]
+      (str* "\"" &doubled "\""))))
 
 (doc derive-model "generates CRUD functions for a type in its own module.
 
@@ -299,7 +309,7 @@ The generated functions live in the type's module.")
         pk-mems (ORM.pairs pk-fields)
         pk-names (map car pk-mems)
         data-mems (ORM.without all-mems pk-names)
-        table-name (str name)
+        table-name (ORM.quote-name name)
         n-data (length data-mems)
         n-pk (length pk-mems)
         is-auto-pk (if (= 1 n-pk) (ORM.auto-pk-type? (cadr (car pk-mems))) false)
@@ -317,9 +327,13 @@ The generated functions live in the type's module.")
             (macro-error "derive-model: primary-key fields cannot be nullable")
           ())
         col-defs (ORM.sql-col-defs backend all-mems)
-        pk-name-str (ORM.join ", " (map str pk-names))
+        pk-name-str (ORM.sql-col-names pk-mems)
         all-names (ORM.sql-col-names all-mems)
         data-names (ORM.sql-col-names data-mems)
+        select-names (ORM.join ", "
+                               (map (fn [m] (ORM.qualify-name name (car m)))
+                                    all-mems))
+        pk-where-names (map (fn [n] (ORM.qualify-name name n)) pk-names)
         data-placeholders (ORM.sql-placeholders backend data-mems 1)
         create-sql (String.concat
           ["CREATE TABLE IF NOT EXISTS "
@@ -343,38 +357,42 @@ The generated functions live in the type's module.")
            " VALUES ("
            insert-placeholders
            ")"])
-        select-all-sql (String.concat ["SELECT " all-names " FROM " table-name])
+        select-all-sql (String.concat
+          ["SELECT " select-names " FROM " table-name])
         select-where-prefix (String.concat
-          ["SELECT " all-names " FROM " table-name " WHERE "])
+          ["SELECT " select-names " FROM " table-name " WHERE "])
         count-sql (String.concat ["SELECT COUNT(*) FROM " table-name])
         count-where-prefix (String.concat
           ["SELECT COUNT(*) FROM " table-name " WHERE "])
-        sum-agg-prefix "SELECT CAST(SUM("
-        avg-agg-prefix "SELECT CAST(AVG("
-        min-agg-prefix "SELECT CAST(MIN("
-        max-agg-prefix "SELECT CAST(MAX("
+        sum-agg-prefix (String.concat ["SELECT CAST(SUM(" table-name "."])
+        avg-agg-prefix (String.concat ["SELECT CAST(AVG(" table-name "."])
+        min-agg-prefix (String.concat ["SELECT CAST(MIN(" table-name "."])
+        max-agg-prefix (String.concat ["SELECT CAST(MAX(" table-name "."])
         agg-col-suffix (String.concat [") AS REAL) FROM " table-name])
         agg-col-where-suffix (String.concat
           [") AS REAL) FROM " table-name " WHERE "])
         select-by-pk-sql (String.concat
           ["SELECT "
-           all-names
+           select-names
            " FROM "
            table-name
            " WHERE "
-           (ORM.sql-where-eq backend pk-mems 1 " AND ")])
+           (ORM.sql-where-eq backend pk-where-names 1 " AND ")])
         delete-by-pk-sql (String.concat
           ["DELETE FROM "
            table-name
            " WHERE "
-           (ORM.sql-where-eq backend pk-mems 1 " AND ")])
+           (ORM.sql-where-eq backend pk-where-names 1 " AND ")])
         update-sql (String.concat
           ["UPDATE "
            table-name
            " SET "
-           (ORM.sql-where-eq backend data-mems 1 ", ")
+           (ORM.sql-where-eq backend
+                             (map (fn [m] (ORM.quote-name (car m))) data-mems)
+                             1
+                             ", ")
            " WHERE "
-           (ORM.sql-where-eq backend pk-mems (+ n-data 1) " AND ")])
+           (ORM.sql-where-eq backend pk-where-names (+ n-data 1) " AND ")])
         delete-where-prefix (String.concat ["DELETE FROM " table-name " WHERE "])
         update-where-prefix (String.concat ["UPDATE " table-name " SET "])
         select-first-sql (String.concat [select-all-sql " LIMIT 1"])
@@ -414,9 +432,9 @@ The generated functions live in the type's module.")
                                     (map
                                       (fn [m]
                                         (String.concat
-                                          [(str (car m))
+                                          [(ORM.quote-name (car m))
                                            "=excluded."
-                                           (str (car m))]))
+                                           (ORM.quote-name (car m))]))
                                       data-mems))
         upsert-sql (String.concat
           ["INSERT INTO "
