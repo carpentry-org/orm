@@ -85,7 +85,8 @@ at expansion time.
 `create-table` emits `NOT NULL` for every column that is not a `Maybe`,
 so the schema enforces what the Carp types claim. Since the DDL is
 `CREATE TABLE IF NOT EXISTS`, this only applies to tables created from
-now on; existing databases keep their current schema.
+now on; existing databases keep their current schema. See
+[Adding missing columns](#adding-missing-columns) for fields you add later.
 
 ### Primary keys
 
@@ -146,6 +147,43 @@ statement fails (e.g. the database is read-only).
 
 `drop-table` runs `DROP TABLE IF EXISTS` and also returns
 `(Result () String)`, so dropping a table that is not there succeeds.
+
+### Adding missing columns
+
+`create-table` leaves a table that already exists as it is. After you add
+fields to a type, `insert` and the finds fail on such a table until it has
+the new columns, too. `add-missing-columns` adds them:
+
+```clojure
+; the table was created for [id Int text String done Bool]
+(deftype Item [id Int text String done Bool due (Maybe String) prio Int])
+(derive-model Item SQLiteBackend [id Int])
+
+(Item.add-missing-columns &db &(Item.init 0 @"" false (Maybe.Nothing) 3))
+; => (Success [@"due" @"prio"])
+```
+
+Existing rows get the values of the row you pass in the new columns, here
+`NULL` and 3. Its other fields are ignored. The result names the added
+columns and is empty if none was missing, so it is safe to call on every
+startup, after `create-table`. If several processes use the database, such as
+the workers of a web server, call it before you start them: while one process
+adds columns, the others can get the error `database is locked`, even with a
+busy timeout.
+
+All columns are added in one transaction, and after an error the table is as
+it was. A missing table is an error, and so is a missing primary-key column,
+which SQLite cannot add, and a call inside an open transaction.
+
+`add-missing-columns` never drops, renames, or retypes a column, and it does
+not check the types of the existing ones. The column of a field that you
+removed or renamed stays, and if it is `NOT NULL` without a default, `insert`
+fails until you drop it by hand.
+
+SQLite needs a default to add a `NOT NULL` column, so a new column that is not
+a `Maybe` keeps `DEFAULT 0`, `0.0`, or `''` in the schema. An `UPDATE` of every
+row fills the new columns, so the table's own `UPDATE` triggers run. One that
+maintains an `updated_at` column sets it to the current time in every old row.
 
 ### Inserting
 
@@ -410,6 +448,7 @@ following functions to the `T` module:
 |----------------------|------------------------------------------------|
 | `create-table`       | `(Fn [&Backend.Db] (Result () String))`        |
 | `drop-table`         | `(Fn [&Backend.Db] (Result () String))`        |
+| `add-missing-columns` | `(Fn [&Backend.Db &T] (Result (Array String) String))` |
 | `insert`             | `(Fn [&Backend.Db &T] (Result Long String))`   |
 | `batch-insert`       | `(Fn [&Backend.Db &(Array T)] (Result () String))` |
 | `upsert`             | `(Fn [&Backend.Db &T] (Result () String))`     |
@@ -450,7 +489,7 @@ writes every column, so its signature does not vary.
 
 ## Backends
 
-A backend is a module that defines six `defndynamic` helpers. The ORM
+A backend is a module that defines eleven `defndynamic` helpers. The ORM
 macro calls them at expansion time to build SQL strings and row marshalling
 code.
 
@@ -465,11 +504,16 @@ code.
   (defndynamic begin-sql [] ...)           ; SQL to begin a transaction
   (defndynamic commit-sql [] ...)          ; SQL to commit a transaction
   (defndynamic rollback-sql [] ...)        ; SQL to roll back a transaction
+  (defndynamic sql-default [t] ...)        ; SQL default for a new column of a type
+  (defndynamic column-exists-sql [table col] ...) ; SQL that returns a row if the column exists
 )
 ```
 
-The `t` passed to `sql-type`, `extract-col`, and `bind-value` is the
-field's declared type, so it is a list `(Maybe T)` for a nullable field
+The last two are only for `add-missing-columns`. Models of a backend without
+`column-exists-sql` do not get that function.
+
+The `t` passed to `sql-type`, `extract-col`, `bind-value`, and `sql-default`
+is the field's declared type, so it is a list `(Maybe T)` for a nullable field
 and a bare symbol otherwise.
 
 `backends/sqlite3.carp` is the reference implementation. It is small
