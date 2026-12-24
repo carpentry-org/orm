@@ -166,7 +166,9 @@ the new columns, too. `add-missing-columns` adds them:
 Existing rows get the values of the row you pass in the new columns, here
 `NULL` and 3. Its other fields are ignored. The result names the added
 columns and is empty if none was missing, so it is safe to call on every
-startup, after `create-table`.
+startup, after `create-table`. If several processes use the database, such as
+the workers of a web server, call it before you start them: while one process
+adds columns, the others get the error `database is locked`.
 
 All columns are added in one transaction, and after an error the table is as
 it was. A missing table is an error, and so is a missing primary-key column,
