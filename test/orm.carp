@@ -68,8 +68,11 @@
    level (Maybe Int)])
 (derive-model Sample SQLiteBackend [id Int])
 
-; A backend without the two helpers for add-missing-columns
+; Without the helpers for add-missing-columns, and with names that have no value
 (defmodule OlderBackend
+  (hidden Handle)
+  (register-type Handle "void*")
+  (doc column-exists-sql "is not supported.")
   (defndynamic sql-type [t] (SQLiteBackend.sql-type t))
   (defndynamic placeholder [n] (SQLiteBackend.placeholder n))
   (defndynamic query-fn [] (SQLiteBackend.query-fn))
@@ -2119,6 +2122,19 @@
         CREATE TRIGGER stop BEFORE UPDATE OF done ON Todo
           BEGIN SELECT RAISE(ABORT, 'stop'); END")
     "add-missing-columns removes the first column when the second fails")
+
+  (assert-equal test
+    "(Error @\"Cannot add a column to a view\") (Success []) (Error @\"no such column: Todo.text\") (Success)"
+    &(grown-todos "CREATE VIEW Todo AS SELECT 1 AS id")
+    "add-missing-columns on a view is an error")
+
+  (let-do [db (old-db "CREATE TABLE Enrollment (cid INTEGER)")
+           added (Enrollment.add-missing-columns &db &(Enrollment.init 0 0 @""))]
+    (SQLite3.close db)
+    (assert-equal test
+      "(Error @\"no such column: Enrollment.sid\")"
+      &(str &added)
+      "add-missing-columns wants every column of a composite PK"))
 
   (let-do [db (old-db
              "CREATE TABLE Sample (id INTEGER PRIMARY KEY); INSERT INTO Sample VALUES (1), (2)")

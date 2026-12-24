@@ -168,16 +168,22 @@ Existing rows get the values of the row you pass in the new columns, here
 columns and is empty if none was missing, so it is safe to call on every
 startup, after `create-table`. If several processes use the database, such as
 the workers of a web server, call it before you start them: while one process
-adds columns, the others get the error `database is locked`.
+adds columns, the others can get the error `database is locked`, even with a
+busy timeout.
 
 All columns are added in one transaction, and after an error the table is as
 it was. A missing table is an error, and so is a missing primary-key column,
 which SQLite cannot add, and a call inside an open transaction.
 
 `add-missing-columns` never drops, renames, or retypes a column, and it does
-not check the types of the existing ones. SQLite needs a default to add a
-`NOT NULL` column, so a new column that is not a `Maybe` keeps `DEFAULT 0`,
-`0.0`, or `''` in the schema.
+not check the types of the existing ones. The column of a field that you
+removed or renamed stays, and if it is `NOT NULL` without a default, `insert`
+fails until you drop it by hand.
+
+SQLite needs a default to add a `NOT NULL` column, so a new column that is not
+a `Maybe` keeps `DEFAULT 0`, `0.0`, or `''` in the schema. An `UPDATE` of every
+row fills the new columns, so the table's own `UPDATE` triggers run. One that
+maintains an `updated_at` column sets it to the current time in every old row.
 
 ### Inserting
 

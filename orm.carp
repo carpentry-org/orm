@@ -263,12 +263,14 @@ any database with a backend.
            (list 'String.append '&s2 'where-clause)]
           (ORM.agg-extract-body query-sym backend '&sql 'params)))
 
+  ; `cdr` first: a variable can't hold the whole entry of a name without a value.
   (hidden backend-has?)
   (defndynamic backend-has? [backend fn-name]
-    (ORM.member? (str fn-name)
-                 (map
-                   (fn [b] (last (String.split-on "." (str (cadr b)))))
-                   (cddr (eval (list 's-expr backend true))))))
+    (any?
+      (fn [b]
+        (and (not (empty? (cdr b)))
+             (= (str fn-name) (last (String.split-on "." (str (car b)))))))
+      (map cdr (cddr (eval (list 's-expr backend true))))))
 
   ; [name, SQL to look for the column, SQL to add it, SQL to fill it]
   (hidden new-column)
