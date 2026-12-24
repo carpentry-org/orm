@@ -55,6 +55,32 @@
                      gift? Bool])
 (derive-model Order-Line SQLiteBackend [order Int line-no Int])
 
+; Model with a column of every type
+(deftype Sample
+  [id Int
+   n Int
+   at Long
+   score Double
+   ratio Float
+   label String
+   on Bool
+   note (Maybe String)
+   level (Maybe Int)])
+(derive-model Sample SQLiteBackend [id Int])
+
+; A backend without the two helpers for add-missing-columns
+(defmodule OlderBackend
+  (defndynamic sql-type [t] (SQLiteBackend.sql-type t))
+  (defndynamic placeholder [n] (SQLiteBackend.placeholder n))
+  (defndynamic query-fn [] (SQLiteBackend.query-fn))
+  (defndynamic last-insert-id-sql [] (SQLiteBackend.last-insert-id-sql))
+  (defndynamic extract-col [t v] (SQLiteBackend.extract-col t v))
+  (defndynamic bind-value [t expr] (SQLiteBackend.bind-value t expr)))
+
+(deftype Plain [id Int
+                n Int])
+(derive-model Plain OlderBackend [id Int])
+
 ; Open a fresh in-memory DB and run the Todo table migration.
 (defn fresh-db []
   (let-do [db (ok (SQLite3.open ":memory:"))]
@@ -93,12 +119,31 @@
 (defn order-id [r]
   (match r (Result.Success o) @(Order.id &o) (Result.Error _) 0))
 
+; an in-memory DB with the tables that the SQL in `script` creates
+(defn old-db [script]
+  (let-do [db (ok (SQLite3.open ":memory:"))]
+    (ignore (SQLite3.query &db script &[]))
+    db))
+
 ; an in-memory DB with one row in the Todo table that `ddl` creates
 (defn old-todos [ddl]
-  (let-do [db (ok (SQLite3.open ":memory:"))]
-    (ignore (SQLite3.query &db ddl &[]))
+  (let-do [db (old-db ddl)]
     (ignore (SQLite3.query &db "INSERT INTO Todo (text) VALUES ('old')" &[]))
     db))
+
+; the statement that would create the table now, without its double quotes
+(def table-sql
+  "SELECT replace(sql, '\"', '') FROM sqlite_master WHERE type = 'table'")
+
+; add-missing-columns on the Todo table of `ddl`: result, schema, rows, a new BEGIN
+(defn grown-todos [ddl]
+  (let-do [db (old-todos ddl)
+           added (Todo.add-missing-columns &db &(Todo.init 7 @"it's" true))
+           sql (SQLite3.query &db table-sql &[])
+           rows (Todo.find-all &db)
+           begun (ORM.begin SQLiteBackend &db)]
+    (SQLite3.close db)
+    (str* &added " " &sql " " &rows " " &begun)))
 
 ; how many of the eight aggregates over `col` are errors
 (defn note-aggregate-errors [col]
@@ -2033,4 +2078,140 @@
   (assert-equal test
     8
     (note-aggregate-errors "score\") AS REAL) FROM Note --")
-    "aggregates over a column with a quote in it are errors"))
+    "aggregates over a column with a quote in it are errors")
+
+  (assert-equal test
+    "(Success [@\"done\"]) (Success [[(Text @\"CREATE TABLE Todo (id INTEGER PRIMARY KEY, text TEXT, done INTEGER NOT NULL DEFAULT 0)\")]]) (Success [(Todo 1 @\"old\" true)]) (Success)"
+    &(grown-todos "CREATE TABLE Todo (id INTEGER PRIMARY KEY, text TEXT)")
+    "add-missing-columns adds a column and fills the old row")
+
+  (assert-equal test
+    "(Success [@\"text\" @\"done\"]) (Success [[(Text @\"CREATE TABLE Todo (id INTEGER PRIMARY KEY, text TEXT NOT NULL DEFAULT '', done INTEGER NOT NULL DEFAULT 0)\")]]) (Success []) (Success)"
+    &(grown-todos "CREATE TABLE Todo (id INTEGER PRIMARY KEY)")
+    "add-missing-columns adds two columns to an empty table")
+
+  (assert-equal test
+    "(Success []) (Success [[(Text @\"CREATE TABLE TODO (ID INTEGER PRIMARY KEY, Text TEXT, DONE INTEGER)\")]]) (Success [(Todo 1 @\"old\" false)]) (Success)"
+    &(grown-todos
+      "CREATE TABLE TODO (ID INTEGER PRIMARY KEY, Text TEXT, DONE INTEGER)")
+    "add-missing-columns ignores the case of existing columns")
+
+  (assert-equal test
+    "(Success []) (Success [[(Text @\"CREATE TABLE Todo (id INTEGER PRIMARY KEY, text TEXT, done AS (id = 1))\")]]) (Success [(Todo 1 @\"old\" true)]) (Success)"
+    &(grown-todos
+      "CREATE TABLE Todo (id INTEGER PRIMARY KEY, text TEXT, done AS (id = 1))")
+    "add-missing-columns sees generated columns")
+
+  (assert-equal test
+    "(Error @\"no such column: Todo.id\") (Success [[(Text @\"CREATE TABLE Todo (text TEXT)\")]]) (Error @\"no such column: Todo.id\") (Success)"
+    &(grown-todos "CREATE TABLE Todo (text TEXT)")
+    "add-missing-columns changes nothing without the PK column")
+
+  (assert-equal test
+    "(Error @\"no such table: Todo\") (Success []) (Error @\"no such table: Todo\") (Success)"
+    &(grown-todos "")
+    "add-missing-columns on a missing table is an error")
+
+  (assert-equal test
+    "(Error @\"stop\") (Success [[(Text @\"CREATE TABLE Todo (id INTEGER PRIMARY KEY)\")]]) (Error @\"no such column: Todo.text\") (Success)"
+    &(grown-todos "CREATE TABLE Todo (id INTEGER PRIMARY KEY);
+        INSERT INTO Todo VALUES (1);
+        CREATE TRIGGER stop BEFORE UPDATE OF done ON Todo
+          BEGIN SELECT RAISE(ABORT, 'stop'); END")
+    "add-missing-columns removes the first column when the second fails")
+
+  (let-do [db (old-db
+             "CREATE TABLE Sample (id INTEGER PRIMARY KEY); INSERT INTO Sample VALUES (1), (2)")
+           row (Sample.init 7
+                            -5
+                            2000000000l
+                            2.5
+                            0.25f
+                            @"it's \"it\""
+                            true
+                            (Maybe.Just @"hi")
+                            (Maybe.Nothing))
+           other (Sample.init 7
+                              1
+                              1l
+                              1.5
+                              1.5f
+                              @""
+                              false
+                              (Maybe.Nothing)
+                              (Maybe.Just 1))
+           added (Sample.add-missing-columns &db &row)
+           again (Sample.add-missing-columns &db &other)
+           sql (SQLite3.query &db table-sql &[])
+           rows (Sample.find-all &db)]
+    (SQLite3.close db)
+    (assert-equal test
+      "(Success [@\"n\" @\"at\" @\"score\" @\"ratio\" @\"label\" @\"on\" @\"note\" @\"level\"]) (Success []) (Success [[(Text @\"CREATE TABLE Sample (id INTEGER PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL DEFAULT 0, score REAL NOT NULL DEFAULT 0.0, ratio REAL NOT NULL DEFAULT 0.0, label TEXT NOT NULL DEFAULT '', on INTEGER NOT NULL DEFAULT 0, note TEXT DEFAULT NULL, level INTEGER DEFAULT NULL)\")]]) (Success [(Sample 1 -5 2000000000 2.5 0.25f @\"it's \\\"it\\\"\" true (Just @\"hi\") (Nothing)) (Sample 2 -5 2000000000 2.5 0.25f @\"it's \\\"it\\\"\" true (Just @\"hi\") (Nothing))])"
+      &(str* &added " " &again " " &sql " " &rows)
+      "add-missing-columns adds and fills a column of every type, once"))
+
+  (let-do [db (old-db
+             "CREATE TABLE 'Order' (id INTEGER PRIMARY KEY); INSERT INTO 'Order' VALUES (1), (2)")
+           added (Order.add-missing-columns &db &(Order.init 0 @"ann" true 3))]
+    (ignore (Order.insert &db &(Order.init 0 @"bob" false 4)))
+    (ignore (Order.update &db &(Order.init 1 @"cleo" false 5)))
+    (ignore (Order.upsert &db &(Order.init 3 @"dan" true 6)))
+    (let-do [rows (Order.find-all &db)
+             paid (order-ids (Order.find-where &db "\"paid?\" = 1" &[]))]
+      (SQLite3.close db)
+      (assert-equal test
+        "(Success [@\"first-name\" @\"paid?\" @\"group\"]) (Success [(Order 1 @\"cleo\" false 5) (Order 2 @\"ann\" true 3) (Order 3 @\"dan\" true 6)]) [2 3]"
+        &(str* &added " " &rows " " &paid)
+        "add-missing-columns: quoted names, then writes to old and new rows")))
+
+  (let-do [db (old-db
+             "CREATE TABLE 'Order-Line' ('order', 'line-no', PRIMARY KEY ('order', 'line-no')); INSERT INTO 'Order-Line' VALUES (1, 1), (1, 2)")
+           added (Order-Line.add-missing-columns &db &(Order-Line.init 0 0 true))]
+    (ignore (Order-Line.upsert &db &(Order-Line.init 1 2 false)))
+    (let-do [rows (Order-Line.find-all &db)]
+      (SQLite3.close db)
+      (assert-equal test
+        "(Success [@\"gift?\"]) (Success [(Order-Line 1 1 true) (Order-Line 1 2 false)])"
+        &(str* &added " " &rows)
+        "add-missing-columns with a composite PK")))
+
+  (let-do [db (old-db "CREATE TABLE Enrollment (sid INTEGER, grade TEXT)")
+           added (Enrollment.add-missing-columns &db &(Enrollment.init 0 0 @""))]
+    (SQLite3.close db)
+    (assert-equal test
+      "(Error @\"no such column: Enrollment.cid\")"
+      &(str &added)
+      "add-missing-columns names the missing column of a composite PK"))
+
+  (let-do [db (old-db
+             "CREATE TABLE Country (code TEXT PRIMARY KEY, name TEXT); INSERT INTO Country VALUES ('fr', 'France')")
+           added (Country.add-missing-columns &db &(germany))]
+    (ignore (Country.insert &db &(germany)))
+    (let-do [rows (Country.find-all &db)]
+      (SQLite3.close db)
+      (assert-equal test
+        "(Success [@\"population\"]) (Success [(Country @\"fr\" @\"France\" 84) (Country @\"de\" @\"Germany\" 84)])"
+        &(str* &added " " &rows)
+        "add-missing-columns with a String PK")))
+
+  (let-do [db (old-todos "CREATE TABLE Todo (id INTEGER PRIMARY KEY, text TEXT)")]
+    (ignore (ORM.begin SQLiteBackend &db))
+    (ignore (SQLite3.query &db "INSERT INTO Todo (text) VALUES ('new')" &[]))
+    (let-do [added (Todo.add-missing-columns &db &(Todo.init 0 @"" true))
+             committed (ORM.commit SQLiteBackend &db)
+             n (Todo.count &db)]
+      (SQLite3.close db)
+      (assert-equal test
+        "(Error @\"cannot start a transaction within a transaction\") (Success) (Success 2)"
+        &(str* &added " " &committed " " &n)
+        "add-missing-columns leaves an open transaction alone")))
+
+  (let-do [db (ok (SQLite3.open ":memory:"))]
+    (ignore (Plain.create-table &db))
+    (ignore (Plain.insert &db &(Plain.init 0 5)))
+    (let-do [rows (Plain.find-all &db)]
+      (SQLite3.close db)
+      (assert-equal test
+        "(Success [(Plain 1 5)])"
+        &(str &rows)
+        "a backend without the helpers for add-missing-columns still works"))))

@@ -261,13 +261,105 @@ any database with a backend.
            (list 'String.append '&s1 where-suffix)
            'sql
            (list 'String.append '&s2 'where-clause)]
-          (ORM.agg-extract-body query-sym backend '&sql 'params))))
+          (ORM.agg-extract-body query-sym backend '&sql 'params)))
+
+  (hidden backend-has?)
+  (defndynamic backend-has? [backend fn-name]
+    (ORM.member? (str fn-name)
+                 (map
+                   (fn [b] (last (String.split-on "." (str (cadr b)))))
+                   (cddr (eval (list 's-expr backend true))))))
+
+  ; [name, SQL to look for the column, SQL to add it, SQL to fill it]
+  (hidden new-column)
+  (defndynamic new-column [backend name m]
+    (let [table (ORM.quote-name name)
+          col (str (car m))]
+      (collect-into
+        (map (fn [s] (list 'copy s))
+             (list col
+                   (ORM.backend-call backend
+                                     'column-exists-sql
+                                     (list (str name) col))
+                   (String.concat
+                     ["ALTER TABLE "
+                      table
+                      " ADD COLUMN "
+                      (ORM.sql-col-defs backend (list m))
+                      " DEFAULT "
+                      (ORM.backend-call backend
+                                        'sql-default
+                                        (list (list 'quote (cadr m))))])
+                   (String.concat
+                     ["UPDATE "
+                      table
+                      " SET "
+                      (ORM.quote-name col)
+                      " = "
+                      (ORM.placeholder-for backend 1)])))
+        array)))
+
+  (hidden add-columns-body)
+  (defndynamic add-columns-body [backend name pk-names data-mems]
+    (let [query-sym (ORM.backend-call backend 'query-fn (list))
+          keys-sql (String.concat
+            ["SELECT "
+             (ORM.join ", " (map (fn [n] (ORM.qualify-name name n)) pk-names))
+             " FROM "
+             (ORM.quote-name name)
+             " LIMIT 1"])
+          columns (collect-into
+            (map (fn [m] (ORM.new-column backend name m)) data-mems)
+            array)]
+      (list 'ORM.with-transaction
+            backend
+            'db
+            (list 'match
+                  (list query-sym 'db keys-sql '&[])
+                  '(Result.Error e)
+                  '(Result.Error e)
+                  '(Result.Success _)
+                  (list 'ORM.add-columns
+                        'db
+                        (list 'ref query-sym)
+                        (list 'ref columns)
+                        (list 'ref (ORM.bind-row-fields backend name data-mems))
+                        0
+                        []))))))
 
 (defmodule ORM
   (hidden quote-col)
   (defn quote-col [col]
     (let [doubled (Pattern.substitute &(Pattern.init "\"") col "\"\"" -1)]
-      (str* "\"" &doubled "\""))))
+      (str* "\"" &doubled "\"")))
+
+  ; Adds the missing ones of `columns` from index `i` on and collects their names.
+  (hidden add-columns)
+  (defn add-columns [db query columns values i added]
+    (if (= i (Array.length columns))
+      (Result.Success added)
+      (let [column (Array.unsafe-nth columns i)
+            col-name (Array.unsafe-nth column 0)
+            exists-sql (Array.unsafe-nth column 1)
+            add-sql (Array.unsafe-nth column 2)
+            fill-sql (Array.unsafe-nth column 3)]
+        (match (~query db exists-sql &[])
+          (Result.Error e) (Result.Error e)
+          (Result.Success found)
+            (if (Array.empty? &found)
+              (match (~query db add-sql &[])
+                (Result.Error e) (Result.Error e)
+                (Result.Success _)
+                  (match (~query db fill-sql &[@(Array.unsafe-nth values i)])
+                    (Result.Error e) (Result.Error e)
+                    (Result.Success _)
+                      (add-columns db
+                                   query
+                                   columns
+                                   values
+                                   (inc i)
+                                   (Array.push-back added @col-name))))
+              (add-columns db query columns values (inc i) added)))))))
 
 (doc derive-model "generates CRUD functions for a type in its own module.
 
@@ -285,6 +377,9 @@ SQL statement and returns `(Result () String)`.
 
 `drop-table` removes the table from the database (safe to call even
 if the table does not exist).
+
+`add-missing-columns` adds the columns that the type has and an existing
+table lacks.
 
 `upsert` inserts a row or updates the data fields if the primary key
 already exists (INSERT ... ON CONFLICT DO UPDATE). All fields including
@@ -474,6 +569,26 @@ does not exist.")
                             '(Result.Success ())
                             '(Result.Error e)
                             '(Result.Error e)))
+
+                (when (ORM.backend-has? backend 'column-exists-sql)
+                  (list 'do
+                        (list 'doc
+                              'add-missing-columns
+                              "adds the columns that the type has and the table
+lacks.
+
+Existing rows get the values of `row` in the new columns; its other
+fields are ignored. Returns the names of the added columns as a
+`(Result (Array String) String)`, empty if none was missing. After an
+error the table is unchanged. A missing table or primary-key column is an
+error, and so is a call inside an open transaction.")
+                        (list 'defn
+                              'add-missing-columns
+                              ['db 'row]
+                              (ORM.add-columns-body backend
+                                                    name
+                                                    pk-names
+                                                    data-mems))))
 
                 (if is-auto-pk
                   (list 'defn

@@ -53,6 +53,25 @@ else raises a macro error at expansion time.
       (SQLiteBackend.scalar-sql-type (SQLiteBackend.inner-type t))
       (String.concat [(SQLiteBackend.scalar-sql-type t) " NOT NULL"])))
 
+  ; The default of a column that is added to an existing table.
+  (hidden sql-default)
+  (defndynamic sql-default [t]
+    (cond
+      (SQLiteBackend.nullable? t) "NULL"
+      (= t 'String) "''"
+      (ORM.member? t '(Double Float)) "0.0"
+      "0"))
+
+  ; SQL that returns a row if the table has the column.
+  (hidden column-exists-sql)
+  (defndynamic column-exists-sql [table col]
+    (String.concat
+      ["SELECT 1 FROM pragma_table_xinfo('"
+       table
+       "') WHERE name = '"
+       col
+       "' COLLATE NOCASE"]))
+
   ; SQLite parameter placeholders are 1-indexed, `?1 ?2 ...`.
   (hidden placeholder)
   (defndynamic placeholder [n] (String.concat ["?" (str n)]))
