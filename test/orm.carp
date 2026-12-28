@@ -164,6 +164,12 @@
       (SQLite3.close db)
       (Array.predicate-count &results &Result.error?))))
 
+; `deftest` only counts the last assertion of a row, `tally` counts the others
+(defmacro tally [assertion]
+  `(let-do [state %assertion]
+    (Test.State.set-passed! test @(Test.State.passed &state))
+    (Test.State.set-failed! test @(Test.State.failed &state))))
+
 (deftest test
   ; find-all returns empty after create-table
   (let-do [db (fresh-db)
@@ -176,7 +182,7 @@
            id1 (insert-todo &db @"buy milk" false)
            id2 (insert-todo &db @"write carp" true)]
     (SQLite3.close db)
-    (ignore (assert-equal test 1l id1 "insert returns rowid 1 for first row"))
+    (tally (assert-equal test 1l id1 "insert returns rowid 1 for first row"))
     (assert-equal test 2l id2 "insert returns rowid 2 for second row"))
 
   ; find-by-id round-trips all fields
@@ -184,12 +190,12 @@
     (ignore (insert-todo &db @"buy milk" false))
     (let-do [t (ok (Todo.find-by-id &db &1))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-equal test
           1
           @(Todo.id &t)
           "find-by-id returns row with matching id"))
-      (ignore
+      (tally
         (assert-equal test
           "buy milk"
           (Todo.text &t)
@@ -205,7 +211,7 @@
     (ignore (Todo.update &db &(Todo.init 1 @"done task" true)))
     (let-do [t (ok (Todo.find-by-id &db &1))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-equal test "done task" (Todo.text &t) "update writes new text"))
       (assert-equal test true @(Todo.done &t) "update writes new done flag")))
 
@@ -216,7 +222,7 @@
     (ignore (Todo.delete-by-id &db &2))
     (let-do [remaining (ok (Todo.find-all &db))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-equal test
           1
           (Array.length &remaining)
@@ -248,7 +254,7 @@
                                 "done = ?1 AND text = ?2"
                                 &[(to-sqlite3 0) (to-sqlite3 @"buy milk")]))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-equal test
           1
           (Array.length &items)
@@ -326,12 +332,12 @@
     (ignore (Note.insert &db &(Note.init 0l @"title" @"body" 3.14 true)))
     (let-do [n (ok (Note.find-by-id &db &1l))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-equal test
           "title"
           (Note.title &n)
           "Note.title round-trips through SQLite"))
-      (ignore
+      (tally
         (assert-equal test
           3.14
           @(Note.score &n)
@@ -424,7 +430,7 @@
                                                               false)))]
     (let-do [rows (ok (Todo.find-all &db))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-true test
           (match res (Result.Success _) true (Result.Error _) false)
           "with-transaction returns success on commit"))
@@ -447,7 +453,7 @@
                                             (Result.Error @"deliberate"))))]
     (let-do [rows (ok (Todo.find-all &db))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-true test
           (match res (Result.Error _) true (Result.Success _) false)
           "with-transaction returns error on body failure"))
@@ -493,12 +499,12 @@
     (ignore (Enrollment.insert &db &(Enrollment.init 2 101 @"C")))
     (let-do [e (ok (Enrollment.find-by-id &db &1 &102))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-equal test
           1
           @(Enrollment.sid &e)
           "composite PK: find-by-id returns correct sid"))
-      (ignore
+      (tally
         (assert-equal test
           102
           @(Enrollment.cid &e)
@@ -564,7 +570,7 @@
     (ignore (Todo.delete-where &db "done = ?1" &[(to-sqlite3 0)]))
     (let-do [remaining (ok (Todo.find-all &db))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-equal test
           1
           (Array.length &remaining)
@@ -645,7 +651,7 @@
                            (to-sqlite3 1)]))
     (let-do [t (ok (Todo.find-by-id &db &1))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-equal test
           "new text"
           (Todo.text &t)
@@ -678,12 +684,12 @@
              e2 (ok (Enrollment.find-by-id &db &1 &102))
              e3 (ok (Enrollment.find-by-id &db &2 &101))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-equal test
           "A+"
           (Enrollment.grade &e1)
           "composite PK: update-where updates first matching row"))
-      (ignore
+      (tally
         (assert-equal test
           "A+"
           (Enrollment.grade &e2)
@@ -803,7 +809,7 @@
     (let-do [yes (ok (Enrollment.exists? &db "sid = ?1" &[(to-sqlite3 1)]))
              no (ok (Enrollment.exists? &db "sid = ?1" &[(to-sqlite3 99)]))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-true test yes "composite PK: exists? true for matching sid"))
       (assert-equal test
         false
@@ -817,12 +823,12 @@
     (ignore (insert-todo &db @"cherry" false))
     (let-do [items (ok (Todo.find-ordered &db "text ASC"))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-equal test
           3
           (Array.length &items)
           "find-ordered returns all rows"))
-      (ignore
+      (tally
         (assert-equal test
           "apple"
           (Todo.text (Array.unsafe-nth &items 0))
@@ -877,7 +883,7 @@
                                         &[(to-sqlite3 0)]
                                         "text ASC"))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-equal test
           2
           (Array.length &items)
@@ -909,9 +915,9 @@
     (ignore (insert-todo &db @"date" true))
     (let-do [page (ok (Todo.find-page &db "text ASC" 2 0))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-equal test 2 (Array.length &page) "find-page returns limit rows"))
-      (ignore
+      (tally
         (assert-equal test
           "apple"
           (Todo.text (Array.unsafe-nth &page 0))
@@ -929,7 +935,7 @@
     (ignore (insert-todo &db @"date" true))
     (let-do [page (ok (Todo.find-page &db "text ASC" 2 2))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-equal test
           2
           (Array.length &page)
@@ -979,7 +985,7 @@
     (ignore (Enrollment.insert &db &(Enrollment.init 3 103 @"C")))
     (let-do [page (ok (Enrollment.find-page &db "grade ASC" 2 0))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-equal test
           2
           (Array.length &page)
@@ -1004,12 +1010,12 @@
                                      2
                                      0))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-equal test
           2
           (Array.length &page)
           "find-where-page returns limit rows"))
-      (ignore
+      (tally
         (assert-equal test
           "banana"
           (Todo.text (Array.unsafe-nth &page 0))
@@ -1070,7 +1076,7 @@
                                            1
                                            0))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-equal test
           1
           (Array.length &page)
@@ -1104,7 +1110,7 @@
            res (Todo.batch-insert &db &items)]
     (let-do [n (ok (Todo.count &db))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-true test
           (match res (Result.Success _) true (Result.Error _) false)
           "batch-insert returns success"))
@@ -1116,17 +1122,17 @@
     (ignore (Todo.batch-insert &db &items))
     (let-do [rows (ok (Todo.find-ordered &db "text ASC"))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-equal test
           "alpha"
           (Todo.text (Array.unsafe-nth &rows 0))
           "batch-insert first row text"))
-      (ignore
+      (tally
         (assert-equal test
           false
           @(Todo.done (Array.unsafe-nth &rows 0))
           "batch-insert first row done flag"))
-      (ignore
+      (tally
         (assert-equal test
           "beta"
           (Todo.text (Array.unsafe-nth &rows 1))
@@ -1162,7 +1168,7 @@
              res (Enrollment.batch-insert &db &items)]
       (let-do [n (ok (Enrollment.count &db))]
         (SQLite3.close db)
-        (ignore
+        (tally
           (assert-true test
             (match res (Result.Success _) true (Result.Error _) false)
             "composite PK: batch-insert returns success"))
@@ -1446,7 +1452,7 @@
     (ignore (Todo.upsert &db &(Todo.init 1 @"new task" false)))
     (let-do [t (ok (Todo.find-by-id &db &1))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-equal test
           "new task"
           (Todo.text &t)
@@ -1462,7 +1468,7 @@
     (ignore (Todo.upsert &db &(Todo.init 1 @"updated" true)))
     (let-do [t (ok (Todo.find-by-id &db &1))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-equal test
           "updated"
           (Todo.text &t)
@@ -1480,7 +1486,7 @@
     (let-do [t1 (ok (Todo.find-by-id &db &1))
              t2 (ok (Todo.find-by-id &db &2))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-equal test
           "keep"
           (Todo.text &t1)
@@ -1538,7 +1544,7 @@
     (let-do [e1 (ok (Enrollment.find-by-id &db &1 &101))
              e2 (ok (Enrollment.find-by-id &db &1 &102))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-equal test
           "A+"
           (Enrollment.grade &e1)
@@ -1567,12 +1573,12 @@
                                      (Maybe.Just 4.5))))
     (let-do [p (ok (Profile.find-by-id &db &1))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-equal test
           &(Maybe.Just @"hi")
           (Profile.bio &p)
           "nullable String round-trips Just"))
-      (ignore
+      (tally
         (assert-equal test
           &(Maybe.Just 30)
           (Profile.age &p)
@@ -1593,12 +1599,12 @@
                                      (Maybe.Nothing))))
     (let-do [p (ok (Profile.find-by-id &db &1))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-equal test
           &(the (Maybe String) (Maybe.Nothing))
           (Profile.bio &p)
           "nullable String round-trips Nothing"))
-      (ignore
+      (tally
         (assert-equal test
           &(the (Maybe Int) (Maybe.Nothing))
           (Profile.age &p)
@@ -1616,7 +1622,7 @@
                      &[]))
     (let-do [p (ok (Profile.find-by-id &db &1))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-equal test
           &(the (Maybe Int) (Maybe.Nothing))
           (Profile.age &p)
@@ -1645,7 +1651,7 @@
     (let-do [p (ok (Profile.find-by-id &db &1))
              n (ok (Profile.count-where &db "bio IS NULL" &[]))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-equal test
           &(the (Maybe String) (Maybe.Nothing))
           (Profile.bio &p)
@@ -1670,7 +1676,7 @@
                                      (Maybe.Nothing))))
     (let-do [p (ok (Profile.find-by-id &db &1))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-equal test
           &(Maybe.Just @"back")
           (Profile.bio &p)
@@ -1699,7 +1705,7 @@
     (let-do [nulls (ok (Profile.find-where &db "bio IS NULL" &[]))
              set (ok (Profile.find-where &db "bio IS NOT NULL" &[]))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-equal test
           "bob"
           (Profile.handle (Array.unsafe-nth &nulls 0))
@@ -1725,7 +1731,7 @@
     (let-do [n (ok (Profile.count-where &db "bio IS NULL" &[]))
              p (ok (Profile.find-by-id &db &1))]
       (SQLite3.close db)
-      (ignore (assert-equal test 1 n "batch-insert writes NULL for Nothing"))
+      (tally (assert-equal test 1 n "batch-insert writes NULL for Nothing"))
       (assert-equal test
         &(Maybe.Just @"hi")
         (Profile.bio &p)
@@ -1750,7 +1756,7 @@
     (let-do [p (ok (Profile.find-by-id &db &1))
              n (ok (Profile.count &db))]
       (SQLite3.close db)
-      (ignore
+      (tally
         (assert-equal test
           &(the (Maybe String) (Maybe.Nothing))
           (Profile.bio &p)
@@ -1784,10 +1790,8 @@
              a (ok (Profile.avg &db "age"))
              mx (ok (Profile.max-val &db "age"))]
       (SQLite3.close db)
-      (ignore
-        (assert-equal test 30.0 s "sum over a nullable column skips NULLs"))
-      (ignore
-        (assert-equal test 15.0 a "avg over a nullable column skips NULLs"))
+      (tally (assert-equal test 30.0 s "sum over a nullable column skips NULLs"))
+      (tally (assert-equal test 15.0 a "avg over a nullable column skips NULLs"))
       (assert-equal test 20.0 mx "max-val over a nullable column skips NULLs")))
 
   ; aggregates over an all-NULL column yield 0.0
@@ -1803,8 +1807,8 @@
              a (ok (Profile.avg &db "age"))
              mn (ok (Profile.min-val &db "age"))]
       (SQLite3.close db)
-      (ignore (assert-equal test 0.0 s "sum over an all-NULL column is 0.0"))
-      (ignore (assert-equal test 0.0 a "avg over an all-NULL column is 0.0"))
+      (tally (assert-equal test 0.0 s "sum over an all-NULL column is 0.0"))
+      (tally (assert-equal test 0.0 a "avg over an all-NULL column is 0.0"))
       (assert-equal test 0.0 mn "min-val over an all-NULL column is 0.0")))
 
   ; find-ordered puts NULLs first, matching SQLite ordering
