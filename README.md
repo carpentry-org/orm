@@ -187,8 +187,8 @@ maintains an `updated_at` column sets it to the current time in every old row.
 
 ### Indexes and unique keys
 
-`derive-indexes` declares which fields to look rows up by, and which must not
-occur twice:
+`derive-indexes` declares the indexes of a table. A `unique` one also keeps two
+rows from having the same values in its fields:
 
 ```clojure
 (deftype User [id Int email String team Int first-name String])
@@ -212,13 +212,16 @@ nothing, so rows with a `NULL` in a unique key never clash, and a finder never
 finds them: `&(Maybe.Nothing)` is always "not found".
 
 `create-indexes` creates the indexes that don't exist yet, so it is safe to
-call on every startup, after `create-table` and `add-missing-columns` and
-before you start other processes that use the database. A missing column is an
-error, and so are rows that already share a unique key. The indexes made
-before the error stay, and the next call goes on from there.
+call on every startup. Call it after `create-table` and `add-missing-columns`,
+and before you start other processes that use the database. A missing column is
+an error, and so are rows that already share a unique key. Since
+`add-missing-columns` gives every old row the same value, this has to be
+`Maybe.Nothing` for a new unique field. The indexes made before an error stay,
+and the next call goes on from there.
 
-An index is never changed or dropped. If you change or remove an entry, drop
-the old index by hand. Its name consists of the kind, the type, and the fields:
+If you change or remove an entry, the old index stays in the database, and a
+unique one still refuses rows. Drop it by hand. Its name consists of the kind,
+the type, and the fields:
 
 ```sql
 DROP INDEX "index User(team,first-name)";

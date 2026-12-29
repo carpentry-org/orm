@@ -1374,8 +1374,12 @@ If the commit itself fails, the transaction is also rolled back.
 (doc derive-indexes "generates `create-indexes` and a finder for each unique
 key in the type's module.
 
-`name` and `backend` are those of [derive-model](#derive-model). Every other
-argument is `(index FIELD ...)` or `(unique FIELD ...)`.
+`name` and `backend` are those of `derive-model`. Every other argument is
+`(index FIELD ...)` or `(unique FIELD ...)`. Call it once per type, with all of
+them.
+
+A finder takes a reference to a value for each field, in the order of the
+entry. `Maybe.Nothing` is never found, because `NULL` equals nothing in SQL.
 
 ```
 (derive-model User SQLiteBackend [id Int])
