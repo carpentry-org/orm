@@ -9,6 +9,7 @@
                text String
                done Bool])
 (derive-model Todo SQLiteBackend [id Int])
+(derive-indexes Todo SQLiteBackend (index done) (unique text))
 
 (deftype Note [id Long
                title String
@@ -36,6 +37,7 @@
    age (Maybe Int)
    rating (Maybe Double)])
 (derive-model Profile SQLiteBackend [id Int])
+(derive-indexes Profile SQLiteBackend (unique handle) (unique age bio))
 
 ; Model with a single non-integer primary key
 (deftype Country [code String
@@ -49,6 +51,7 @@
                 paid? Bool
                 group Int])
 (derive-model Order SQLiteBackend [id Int])
+(derive-indexes Order SQLiteBackend (unique group first-name) (index paid?))
 
 (deftype Order-Line [order Int
                      line-no Int
@@ -83,6 +86,7 @@
 (deftype Plain [id Int
                 n Int])
 (derive-model Plain OlderBackend [id Int])
+(derive-indexes Plain OlderBackend (unique n))
 
 ; Open a fresh in-memory DB and run the Todo table migration.
 (defn fresh-db []
@@ -163,6 +167,19 @@
                       (Note.max-val-where &db col "1 = 1" &[])]]
       (SQLite3.close db)
       (Array.predicate-count &results &Result.error?))))
+
+; the statements that would create the indexes now, without their double quotes
+(def indexes-sql
+  "SELECT replace(sql, '\"', '') FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL")
+
+; how SQLite would run a SELECT on the Order table with the clause `where`
+(defn order-plan [db where]
+  (let [sql (str* "EXPLAIN QUERY PLAN SELECT * FROM \"Order\" WHERE " where)]
+    (str &(SQLite3.query db &sql &[]))))
+
+; the message with which derive-indexes stops, "" if it takes the entries
+(defmacro index-mistake [name :rest specs]
+  (ORM.derive-indexes-mistake name specs))
 
 ; `deftest` only counts the last assertion of a row, `tally` counts the others
 (defmacro tally [assertion]
@@ -2234,4 +2251,181 @@
       (assert-equal test
         "(Success [(Plain 1 5)])"
         &(str &rows)
-        "a backend without the helpers for add-missing-columns still works"))))
+        "a backend without the helpers for add-missing-columns still works")))
+
+  (let-do [db (fresh-orders)
+           made [(Order.create-indexes &db) (Order.create-indexes &db)]
+           sql (SQLite3.query &db indexes-sql &[])]
+    (SQLite3.close db)
+    (assert-equal test
+      "[(Success) (Success)] (Success [[(Text @\"CREATE UNIQUE INDEX unique Order(group,first-name) ON Order (group, first-name)\")] [(Text @\"CREATE INDEX index Order(paid?) ON Order (paid?)\")]])"
+      &(str* &made " " &sql)
+      "create-indexes makes every index once"))
+
+  (let-do [db (fresh-orders)
+           key "\"Order\".\"group\" = 3 AND \"Order\".\"first-name\" = 'cleo'"
+           key-index #"USING INDEX unique Order\(group,first\-name\) \(group=. AND first\-name=.\)"
+           before (Pattern.matches? key-index &(order-plan &db key))]
+    (ignore (Order.create-indexes &db))
+    (let-do [used [before
+                   (Pattern.matches? key-index &(order-plan &db key))
+                   (Pattern.matches?
+                     #"USING INDEX index Order\(paid.\) \(paid.=.\)"
+                     &(order-plan &db "\"Order\".\"paid?\" = 1"))]]
+      (SQLite3.close db)
+      (assert-equal test &[false true true] &used "SQLite uses the indexes")))
+
+  (let-do [db (fresh-orders)]
+    (ignore (Order.create-indexes &db))
+    (let-do [results [(Order.insert &db &(Order.init 0 @"cleo" false 3))
+                      (Order.insert &db &(Order.init 0 @"cleo" true 4))
+                      (Order.insert &db &(Order.init 0 @"dan" true 3))]
+             written [(Order.upsert &db &(Order.init 9 @"cleo" false 3))
+                      (Order.update &db &(Order.init 2 @"cleo" false 3))]
+             rows (Order.find-all &db)]
+      (SQLite3.close db)
+      (tally
+        (assert-equal test
+          "[(Error @\"UNIQUE constraint failed: Order.group, Order.first-name\") (Success 4) (Success 5)]"
+          &(str &results)
+          "insert refuses a row only if all fields of a unique key clash"))
+      (tally
+        (assert-equal test
+          2
+          (Array.predicate-count &written &Result.error?)
+          "upsert and update refuse a clash with a unique key"))
+      (assert-equal test
+        "(Success [(Order 1 @\"cleo\" true 3) (Order 2 @\"ada\" false 1) (Order 3 @\"bob\" true 2) (Order 4 @\"cleo\" true 4) (Order 5 @\"dan\" true 3)])"
+        &(str &rows)
+        "a refused row changes nothing")))
+
+  (let-do [db (fresh-orders)
+           found [(order-id (Order.find-by-group-and-first-name &db &3 "cleo"))
+                  (order-id (Order.find-by-group-and-first-name &db &2 "bob"))
+                  (order-id (Order.find-by-group-and-first-name &db &3 "bob"))]]
+    (SQLite3.close db)
+    (assert-equal test
+      &[1 3 0]
+      &found
+      "a finder compares every field, in the order of the entry"))
+
+  (let-do [db (fresh-profiles)
+           made (Profile.create-indexes &db)
+           nobody (the (Maybe String) (Maybe.Nothing))
+           ids [(Profile.insert &db
+                                &(Profile.init 0
+                                               @"ann"
+                                               @&nobody
+                                               (Maybe.Just 30)
+                                               (Maybe.Nothing)))
+                (Profile.insert &db
+                                &(Profile.init 0
+                                               @"bob"
+                                               @&nobody
+                                               (Maybe.Just 30)
+                                               (Maybe.Nothing)))
+                (Profile.insert &db
+                                &(Profile.init 0
+                                               @"cy"
+                                               (Maybe.Just @"hi")
+                                               (Maybe.Just 30)
+                                               (Maybe.Nothing)))
+                (Profile.insert &db
+                                &(Profile.init 0
+                                               @"dan"
+                                               (Maybe.Just @"hi")
+                                               (Maybe.Just 30)
+                                               (Maybe.Nothing)))]
+           found [(Profile.find-by-handle &db "bob")
+                  (Profile.find-by-age-and-bio &db
+                                               &(Maybe.Just 30)
+                                               &(Maybe.Just @"hi"))
+                  (Profile.find-by-age-and-bio &db
+                                               &(Maybe.Just 30)
+                                               &(Maybe.Nothing))]]
+    (SQLite3.close db)
+    (tally
+      (assert-equal test
+        "(Success) [(Success 1) (Success 2) (Success 3) (Error @\"UNIQUE constraint failed: Profile.age, Profile.bio\")]"
+        &(str* &made " " &ids)
+        "NULLs don't clash in a unique key"))
+    (assert-equal test
+      "[(Success (Profile 2 @\"bob\" (Nothing) (Just 30) (Nothing))) (Success (Profile 3 @\"cy\" (Just @\"hi\") (Just 30) (Nothing))) (Error @\"not found\")]"
+      &(str &found)
+      "finders on nullable fields, Nothing finds nothing"))
+
+  (let-do [db (old-db
+             "CREATE TABLE Todo (id INTEGER PRIMARY KEY, done INTEGER); INSERT INTO Todo VALUES (1, 0), (2, 0)")
+           early (Todo.create-indexes &db)
+           none (SQLite3.query &db indexes-sql &[])
+           added (Todo.add-missing-columns &db &(Todo.init 0 @"old" false))
+           clash (Todo.create-indexes &db)
+           one (SQLite3.query &db indexes-sql &[])]
+    (ignore (Todo.delete-by-id &db &2))
+    (let-do [again (Todo.create-indexes &db)
+             twice (Todo.insert &db &(Todo.init 0 @"old" true))
+             n (Todo.count &db)]
+      (SQLite3.close db)
+      (tally
+        (assert-equal test
+          "(Error @\"no such column: Todo.text\") (Success [])"
+          &(str* &early " " &none)
+          "create-indexes makes no index if a column is missing"))
+      (tally
+        (assert-equal test
+          "(Success [@\"text\"]) (Error @\"UNIQUE constraint failed: Todo.text\") (Success [[(Text @\"CREATE INDEX index Todo(done) ON Todo (done)\")]])"
+          &(str* &added " " &clash " " &one)
+          "create-indexes stops at rows that share a unique key"))
+      (assert-equal test
+        "(Success) (Error @\"UNIQUE constraint failed: Todo.text\") (Success 1)"
+        &(str* &again " " &twice " " &n)
+        "create-indexes goes on once the rows are different")))
+
+  (let-do [db (old-db
+             "CREATE TABLE 'Order' (id INTEGER PRIMARY KEY, 'group' INTEGER, 'paid?' INTEGER)")
+           results [(Order.create-indexes &db) (Todo.create-indexes &db)]
+           sql (SQLite3.query &db indexes-sql &[])]
+    (SQLite3.close db)
+    (assert-equal test
+      "[(Error @\"no such column: Order.first-name\") (Error @\"no such table: Todo\")] (Success [])"
+      &(str* &results " " &sql)
+      "create-indexes asks for every column and the table"))
+
+  (let-do [db (ok (SQLite3.open ":memory:"))]
+    (ignore (Plain.create-table &db))
+    (let-do [made (Plain.create-indexes &db)
+             ids [(Plain.insert &db &(Plain.init 0 5))
+                  (Plain.insert &db &(Plain.init 0 5))]
+             found (Plain.find-by-n &db &5)]
+      (SQLite3.close db)
+      (assert-equal test
+        "(Success) [(Success 1) (Error @\"UNIQUE constraint failed: Plain.n\")] (Success (Plain 1 5))"
+        &(str* &made " " &ids " " &found)
+        "a backend without the helpers for add-missing-columns has indexes")))
+
+  (assert-equal test
+    &[@"expected (index FIELD ...) or (unique FIELD ...) with fields of the type, each once, got (unique titel)"
+      @"expected (index FIELD ...) or (unique FIELD ...) with fields of the type, each once, got (index body titel)"
+      @"expected (index FIELD ...) or (unique FIELD ...) with fields of the type, each once, got (unique body body)"
+      @"expected (index FIELD ...) or (unique FIELD ...) with fields of the type, each once, got (uniqe title)"
+      @"expected (index FIELD ...) or (unique FIELD ...) with fields of the type, each once, got (index)"
+      @"expected (index FIELD ...) or (unique FIELD ...) with fields of the type, each once, got title"
+      @"(unique id) would make a second find-by-id"
+      @"(unique title) would make a second find-by-title"
+      @"(index title) would make a second (index title)"
+      @"no index given"
+      @"called twice, put all indexes into one call"
+      @""]
+    &[@(index-mistake Note (unique titel))
+      @(index-mistake Note (index title) (index body titel))
+      @(index-mistake Note (unique body body))
+      @(index-mistake Note (uniqe title))
+      @(index-mistake Note (index))
+      @(index-mistake Note title)
+      @(index-mistake Note (unique id))
+      @(index-mistake Note (unique title) (unique title))
+      @(index-mistake Note (index title) (unique title) (index title))
+      @(index-mistake Note)
+      @(index-mistake Todo (index done))
+      @(index-mistake Note (unique title) (index title) (unique title id))]
+    "derive-indexes names the mistake in an entry"))

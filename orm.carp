@@ -31,6 +31,9 @@ ORM core and the `sqlite3` package transitively:
 functions in the type's module. The SQL dialect and row marshalling are
 delegated to a backend module, so the same model definition works against
 any database with a backend.
+
+`derive-indexes` declares indexes and unique keys for such a type, and emits
+`create-indexes` and a finder for each unique key.
 ")
 
 (defmodule ORM
@@ -177,6 +180,19 @@ any database with a backend.
           pk-mems)
         array)))
 
+  ; Like `bind-pk-args`, but only takes arguments of the fields' types.
+  (hidden bind-typed-args)
+  (defndynamic bind-typed-args [backend mems]
+    (let [n (length mems)]
+      (collect-into
+        (ORM.map-idx
+          (fn [i m]
+            (ORM.bind-for backend
+                          (cadr m)
+                          (list 'the (list 'Ref (cadr m)) (ORM.pk-param-sym n i))))
+          mems)
+        array)))
+
   ; Columns are copied into locals `c0`, `c1`, ... to satisfy the borrow checker.
   (hidden row-let-bindings)
   (defndynamic row-let-bindings [mems cols-form]
@@ -272,6 +288,40 @@ any database with a backend.
              (= (str fn-name) (last (String.split-on "." (str (car b)))))))
       (map cdr (cddr (eval (list 's-expr backend true))))))
 
+  ; SQL that fails if the table lacks one of the columns `names`.
+  (hidden sql-probe)
+  (defndynamic sql-probe [name names]
+    (String.concat
+      ["SELECT "
+       (ORM.join ", " (map (fn [n] (ORM.qualify-name name n)) names))
+       " FROM "
+       (ORM.quote-name name)
+       " LIMIT 1"]))
+
+  (hidden find-by-defn)
+  (defndynamic find-by-defn [backend name mems fn-name keys binds]
+    (let [columns (fn [ms] (map (fn [m] (ORM.qualify-name name (car m))) ms))
+          sql (String.concat
+            ["SELECT "
+             (ORM.join ", " (columns mems))
+             " FROM "
+             (ORM.quote-name name)
+             " WHERE "
+             (ORM.sql-where-eq backend (columns keys) 1 " AND ")])]
+      (list 'defn
+            fn-name
+            (collect-into (cons 'db (ORM.pk-param-syms keys)) array)
+            (list 'match
+                  (list
+                    (ORM.backend-call backend 'query-fn (list))
+                    'db
+                    sql
+                    (list 'ref binds))
+                  '(Result.Error e)
+                  '(Result.Error e)
+                  '(Result.Success rows)
+                  (ORM.first-row backend name mems)))))
+
   ; [name, SQL to look for the column, SQL to add it, SQL to fill it]
   (hidden new-column)
   (defndynamic new-column [backend name m]
@@ -304,12 +354,7 @@ any database with a backend.
   (hidden add-columns-body)
   (defndynamic add-columns-body [backend name pk-names data-mems]
     (let [query-sym (ORM.backend-call backend 'query-fn (list))
-          keys-sql (String.concat
-            ["SELECT "
-             (ORM.join ", " (map (fn [n] (ORM.qualify-name name n)) pk-names))
-             " FROM "
-             (ORM.quote-name name)
-             " LIMIT 1"])
+          keys-sql (ORM.sql-probe name pk-names)
           columns (collect-into
             (map (fn [m] (ORM.new-column backend name m)) data-mems)
             array)]
@@ -327,7 +372,70 @@ any database with a backend.
                         (list 'ref columns)
                         (list 'ref (ORM.bind-row-fields backend name data-mems))
                         0
-                        []))))))
+                        [])))))
+
+  (hidden index-unique?)
+  (defndynamic index-unique? [spec] (= 'unique (car spec)))
+
+  (hidden finder-name)
+  (defndynamic finder-name [spec]
+    (String.concat ["find-by-" (ORM.join "-and-" (map str (cdr spec)))]))
+
+  ; `(index FIELD ...)` or `(unique FIELD ...)`, all fields of the type and none twice
+  (hidden index-spec?)
+  (defndynamic index-spec? [mems spec]
+    (cond
+      (not (list? spec)) false
+      (< (length spec) 2) false
+      (not (ORM.member? (car spec) '(index unique))) false
+      (= (length (cdr spec)) (length (ORM.only mems (cdr spec))))))
+
+  ; The first mistake in `specs`, or "". `taken` holds what the entries before made.
+  (hidden index-mistake)
+  (defndynamic index-mistake [mems specs taken]
+    (if (empty? specs)
+      ""
+      (let [spec (car specs)]
+        (if (ORM.index-spec? mems spec)
+          (let [made (if (ORM.index-unique? spec)
+                  (ORM.finder-name spec)
+                  (str spec))]
+            (if (ORM.member? made taken)
+              (String.concat [(str spec) " would make a second " made])
+              (ORM.index-mistake mems (cdr specs) (cons made taken))))
+          (String.concat
+            ["expected (index FIELD ...) or (unique FIELD ...) with fields of the type, each once, got "
+             (str spec)])))))
+
+  ; What is wrong with a call of `derive-indexes`, or "".
+  (hidden derive-indexes-mistake)
+  (defndynamic derive-indexes-mistake [name specs]
+    (let [mems (eval (list 'members name))]
+      (cond
+        (empty? specs) "no index given"
+        (not (empty? (eval (list 'meta (Symbol.prefix name 'init) "indexes"))))
+          "called twice, put all indexes into one call"
+        (ORM.index-mistake mems specs (list "find-by-id")))))
+
+  ; Kind and fields are in the name, because IF NOT EXISTS compares nothing else.
+  (hidden index-sql)
+  (defndynamic index-sql [name spec]
+    (String.concat
+      [(if (ORM.index-unique? spec) "CREATE UNIQUE INDEX" "CREATE INDEX")
+       " IF NOT EXISTS "
+       (ORM.quote-name
+         (String.concat
+           [(str (car spec))
+            " "
+            (str name)
+            "("
+            (ORM.join "," (map str (cdr spec)))
+            ")"]))
+       " ON "
+       (ORM.quote-name name)
+       " ("
+       (ORM.join ", " (map ORM.quote-name (cdr spec)))
+       ")"])))
 
 (defmodule ORM
   (hidden quote-col)
@@ -468,13 +576,6 @@ The generated functions live in the type's module.")
         agg-col-suffix (String.concat [") AS REAL) FROM " table-name])
         agg-col-where-suffix (String.concat
           [") AS REAL) FROM " table-name " WHERE "])
-        select-by-pk-sql (String.concat
-          ["SELECT "
-           select-names
-           " FROM "
-           table-name
-           " WHERE "
-           (ORM.sql-where-eq backend pk-where-names 1 " AND ")])
         delete-by-pk-sql (String.concat
           ["DELETE FROM "
            table-name
@@ -916,18 +1017,12 @@ WHERE clause.
                                           max-agg-prefix
                                           agg-col-where-suffix))
 
-                (list 'defn
-                      'find-by-id
-                      (collect-into (cons 'db pk-params) array)
-                      (list 'match
-                            (list query-sym
-                                  'db
-                                  select-by-pk-sql
-                                  (list 'ref pk-binds))
-                            '(Result.Error e)
-                            '(Result.Error e)
-                            '(Result.Success rows)
-                            (ORM.first-row backend name all-mems)))
+                (ORM.find-by-defn backend
+                                  name
+                                  all-mems
+                                  'find-by-id
+                                  pk-mems
+                                  pk-binds)
 
                 (list 'defn
                       'update
@@ -1275,3 +1370,67 @@ If the commit itself fails, the transaction is also rolled back.
                                     '(Result.Error e))
                               '(Result.Success _)
                               '(Result.Success v))))))))
+
+(doc derive-indexes "generates `create-indexes` and a finder for each unique
+key in the type's module.
+
+`name` and `backend` are those of [derive-model](#derive-model). Every other
+argument is `(index FIELD ...)` or `(unique FIELD ...)`.
+
+```
+(derive-model User SQLiteBackend [id Int])
+(derive-indexes User SQLiteBackend (unique email) (index team first-name))
+
+(User.create-indexes &db)            ; (Result () String)
+(User.find-by-email &db \"a@x.org\")  ; (Result User String)
+```")
+(defmacro derive-indexes [name backend :rest specs]
+  (let [mistake (ORM.derive-indexes-mistake name specs)
+        _ (unless (= "" mistake)
+          (macro-error
+            (String.concat ["derive-indexes: " (str name) ": " mistake])))
+        ; on `init`, because running the deftype again clears it
+        _ (eval
+          (list 'meta-set!
+                (Symbol.prefix name 'init)
+                "indexes"
+                (list 'quote specs)))
+        mems (eval (list 'members name))
+        query-sym (ORM.backend-call backend 'query-fn (list))
+        ; SQLite would index the text "nick" if the table lacks the column `nick`
+        probe (ORM.sql-probe name (reduce append (list) (map cdr specs)))
+        sqls (cons probe (map (fn [s] (ORM.index-sql name s)) specs))]
+    (eval
+      (append
+        (list 'defmodule
+              name
+              (list 'doc
+                    'create-indexes
+                    "creates the indexes that don't exist yet.
+
+Returns `(Result () String)`. Safe to call on every startup, after
+`create-table` and `add-missing-columns`. A missing column is an error, and so
+are rows that already share a unique key.")
+              (list 'defn
+                    'create-indexes
+                    ['db]
+                    (reduce
+                      (fn [rest sql]
+                        (list 'match
+                              (list query-sym 'db sql '&[])
+                              '(Result.Error e)
+                              '(Result.Error e)
+                              '(Result.Success _)
+                              rest))
+                      '(Result.Success ())
+                      (reverse sqls))))
+        (map
+          (fn [spec]
+            (let [keys (map (fn [n] (car (ORM.only mems (list n)))) (cdr spec))]
+              (ORM.find-by-defn backend
+                                name
+                                mems
+                                (Symbol.from (ORM.finder-name spec))
+                                keys
+                                (ORM.bind-typed-args backend keys))))
+          (filter (fn [s] (ORM.index-unique? s)) specs))))))

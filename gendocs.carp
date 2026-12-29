@@ -9,6 +9,7 @@
                 "A database-agnostic ORM layer for Carp. `derive-model`
 generates CRUD functions for a type by reading its `members` at macro-expansion
 time and delegating SQL dialect / row marshalling to a pluggable backend.
+`derive-indexes` adds indexes and unique keys.
 
 See the [README](https://github.com/carpentry-org/orm) for usage.")
 
